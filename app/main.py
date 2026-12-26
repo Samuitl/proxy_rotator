@@ -6,8 +6,10 @@ import time
 
 import uvicorn
 
-try:  # schnellere Event-Loop, falls installiert
+try:  # schnellere Event-Loop, falls installiert (abschaltbar mit DISABLE_UVLOOP=1)
     import uvloop
+    if os.environ.get("DISABLE_UVLOOP", "").lower() in ("1", "true", "yes"):
+        uvloop = None
 except ImportError:
     uvloop = None
 
@@ -74,7 +76,8 @@ async def main():
                       "scraper": scraper, "geoip": geoip, "secret_key": secret_key, "dashboard_password": dash_pw})
     server = uvicorn.Server(uvicorn.Config(app, host=config.DASHBOARD_HOST, port=config.DASHBOARD_PORT,
                                            log_level="warning", access_log=False))
-    log.info("Dashboard auf http://%s:%s", config.DASHBOARD_HOST, config.DASHBOARD_PORT)
+    log.info("Dashboard auf http://%s:%s (Event-Loop: %s)", config.DASHBOARD_HOST, config.DASHBOARD_PORT,
+             "uvloop" if uvloop else "asyncio")
     try:
         await server.serve()
     finally:

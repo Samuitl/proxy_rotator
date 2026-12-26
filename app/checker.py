@@ -92,7 +92,9 @@ class Checker:
         self.status = {"running": False, "checked_total": 0, "alive_found": 0, "prefilter_total": 0,
                        "prefilter_pass": 0, "tcp_busy": 0, "full_busy": 0, "rate": 0.0,
                        "queued": 0, "last_flush": None,
-                       "paused": False, "paused_reason": None, "boost": False, "workers": {}}
+                       "paused": False, "paused_reason": None, "boost": False, "workers": {},
+                       "tcp_waiting": 0, "q_tcp": 0, "q_full": 0, "worker_restarts": 0}
+        self._stall_ticks = 0
 
     def _fetch_real_ip(self):
         for url in REAL_IP_URLS:
@@ -251,24 +253,40 @@ class Checker:
                 log.exception("Feeder-Fehler")
                 await asyncio.sleep(5)
 
+    @staticmethod
+    def _cancelled_by_us():
+        """True, wenn der Worker selbst abgebrochen wird (Pause/Herunterskalieren) – nicht nur eine innere Operation."""
+        t = asyncio.current_task()
+        return bool(t and t.cancelling())
+
     async def _tcp_worker(self):
         while True:
             row = await self.q_tcp.get()
             self.status["tcp_busy"] += 1
+            busy = True
             try:
                 ok = await self.tcp_probe(row["host"], row["port"], self.s.prefilter_timeout_s)
                 self.status["prefilter_total"] += 1
                 if ok:
                     self.status["prefilter_pass"] += 1
                     self.status["tcp_busy"] -= 1
-                    await self.q_full.put(row)
+                    busy = False
+                    self.status["tcp_waiting"] += 1   # wartet auf einen freien Platz in der vollen Prüfung
+                    try:
+                        await self.q_full.put(row)
+                    finally:
+                        self.status["tcp_waiting"] -= 1
                     continue
                 self._result(row, {"ok": False, "error": "TCP"})
             except asyncio.CancelledError:
-                raise
+                if self._cancelled_by_us():
+                    raise
+                self._result(row, {"ok": False, "error": "Abbruch"})  # nie den Worker sterben lassen
             except Exception:  # noqa: BLE001
                 self._result(row, {"ok": False, "error": "TCP"})
-            self.status["tcp_busy"] -= 1
+            finally:
+                if busy:
+                    self.status["tcp_busy"] -= 1
 
     async def _full_worker(self):
         while True:
@@ -277,7 +295,9 @@ class Checker:
             try:
                 self._result(row, await self.check(row))
             except asyncio.CancelledError:
-                raise
+                if self._cancelled_by_us():
+                    raise
+                self._result(row, {"ok": False, "error": "Abbruch"})  # nie den Worker sterben lassen
             except Exception as e:  # noqa: BLE001
                 self._result(row, {"ok": False, "error": type(e).__name__})
             finally:
@@ -302,6 +322,32 @@ class Checker:
             now = time.time()
             self.db.many("UPDATE proxies SET next_check=? WHERE id=?", [(now, i) for i in ids])
 
+    def _prune(self, workers, name):
+        """Beendete Worker entfernen (werden von _scale ersetzt) und den Grund protokollieren."""
+        dead = [t for t in workers if t.done()]
+        for t in dead:
+            workers.remove(t)
+            self.status["worker_restarts"] += 1
+            if not t.cancelled() and t.exception():
+                log.error("%s-Worker beendet, wird neu gestartet", name, exc_info=t.exception())
+            else:
+                log.warning("%s-Worker unerwartet beendet, wird neu gestartet", name)
+
+    def _watchdog(self):
+        """Volle Prüfung nimmt nichts mehr ab, obwohl ihre Warteschlange voll ist → Worker neu starten."""
+        if self._paused or not self._full_workers:
+            self._stall_ticks = 0
+            return
+        stalled = self.q_full.full() and self.status["full_busy"] == 0
+        self._stall_ticks = self._stall_ticks + 1 if stalled else 0
+        if self._stall_ticks >= 5:  # ~10 s
+            log.warning("Volle Prüfung hängt (Warteschlange voll, niemand prüft) – Worker werden neu gestartet")
+            for t in self._full_workers:
+                t.cancel()
+            self._full_workers.clear()
+            self.status["worker_restarts"] += 1
+            self._stall_ticks = 0
+
     def _scale(self, workers, target, factory):
         while len(workers) < target:
             workers.append(asyncio.create_task(factory()))
@@ -311,6 +357,9 @@ class Checker:
     async def _supervisor(self):
         while True:
             await self.refresh_real_ip()
+            self._prune(self._tcp_workers, "Vortest")
+            self._prune(self._full_workers, "Prüf")
+            self._watchdog()
             w = workload(self.s)
             if w["checker_paused"]:
                 if not self._paused:
@@ -332,6 +381,7 @@ class Checker:
                                workers={"prefilter": len(self._tcp_workers), "check": len(self._full_workers)})
             self.status["rate"] = self._rate()
             self.status["queued"] = self.q_tcp.qsize() + self.q_full.qsize()
+            self.status["q_tcp"], self.status["q_full"] = self.q_tcp.qsize(), self.q_full.qsize()
             await self.flush()
             await asyncio.sleep(2)
 

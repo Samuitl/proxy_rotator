@@ -396,7 +396,10 @@ async function loadStats() {
       : ck.boost ? `<b>Zeitfenster aktiv</b> bis ${esc(ck.schedule.until)} · ${num(ck.workers.prefilter)} Vortests / ${num(ck.workers.check)} Prüfungen`
       : `normal · nächstes Zeitfenster ab ${esc(ck.schedule.next || '–')}`],
     ['Prüfrate', `${num(ck.rate)} / s`],
-    ['In Arbeit', `Vortest ${num(ck.tcp_busy)} · volle Prüfung ${num(ck.full_busy)} · Puffer ${num(ck.queued)}`],
+    ['In Arbeit', `Vortest ${num(ck.tcp_busy)} · wartet auf Prüfung ${num(ck.tcp_waiting)} · volle Prüfung ${num(ck.full_busy)}`],
+    ['Puffer', `${num(ck.q_tcp)} vor dem Vortest · ${num(ck.q_full)} vor der vollen Prüfung` +
+      (ck.tcp_waiting > 0 && ck.full_busy >= (ck.workers.check || 1) * 0.9 ? ' <span class="err">– volle Prüfung ist die Engstelle</span>' : '')],
+    ...(ck.worker_restarts ? [['Worker-Neustarts', `<span class="err">${num(ck.worker_restarts)}</span> <span class="hint">(Details im Container-Log)</span>`]] : []),
     ['Vortest bestanden', `${passRate} % von ${num(ck.prefilter_total)}`],
     ['Geprüft seit Start', `${num(ck.checked_total)} · ${num(ck.alive_found)} funktionierten`],
     ['Fällig', `${num(q.preferred_due)} bevorzugt · ${num(q.other_due)} sonstige`],
