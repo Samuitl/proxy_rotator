@@ -199,8 +199,11 @@ def create_app(ctx):
             proto = data.get("protocol")
             if not url.startswith(("http://", "https://")) or proto not in config.PROTOCOLS:
                 return JSONResponse({"error": "URL (http/https) und Protokoll nötig"}, status_code=400)
-            db.x("INSERT OR IGNORE INTO sources(url, protocol, decode, max_pages) VALUES(?,?,?,?)",
-                 (url, proto, 1 if data.get("decode") else 0, _pages(data.get("max_pages"))))
+            db.x("INSERT OR IGNORE INTO sources(url, protocol, decode, max_pages, via_proxy, direct_pages, page_delay) "
+                 "VALUES(?,?,?,?,?,?,?)",
+                 (url, proto, 1 if data.get("decode") else 0, _pages(data.get("max_pages")),
+                  1 if data.get("via_proxy") else 0, _int(data.get("direct_pages"), 3, 0, 5000),
+                  _float(data.get("page_delay"), 1.0, 0, 120)))
         return JSONResponse(db.q("SELECT * FROM sources ORDER BY protocol, url"))
 
     @authed
@@ -218,13 +221,29 @@ def create_app(ctx):
                 db.x("UPDATE sources SET decode=? WHERE id=?", (1 if data["decode"] else 0, sid))
             if "max_pages" in data:
                 db.x("UPDATE sources SET max_pages=? WHERE id=?", (_pages(data["max_pages"]), sid))
+            if "via_proxy" in data:
+                db.x("UPDATE sources SET via_proxy=? WHERE id=?", (1 if data["via_proxy"] else 0, sid))
+            if "direct_pages" in data:
+                db.x("UPDATE sources SET direct_pages=? WHERE id=?", (_int(data["direct_pages"], 3, 0, 5000), sid))
+            if "page_delay" in data:
+                db.x("UPDATE sources SET page_delay=? WHERE id=?", (_float(data["page_delay"], 1.0, 0, 120), sid))
         return JSONResponse({"ok": True})
 
-    def _pages(v):
+    def _int(v, default, lo, hi):
         try:
-            return max(1, min(int(v or 1), 100))
+            return max(lo, min(int(v), hi))
         except (TypeError, ValueError):
-            return 1
+            return default
+
+    def _float(v, default, lo, hi):
+        try:
+            return max(lo, min(float(v), hi))
+        except (TypeError, ValueError):
+            return default
+
+    def _pages(v):
+        from .scraper import MAX_PAGES
+        return _int(v or 1, 1, 1, MAX_PAGES)
 
     @authed
     async def api_source_preview(request):
@@ -234,13 +253,15 @@ def create_app(ctx):
         if not url.startswith(("http://", "https://")):
             return JSONResponse({"error": "URL (http/https) nötig"}, status_code=400)
         src = {"url": url, "protocol": data.get("protocol") if data.get("protocol") in config.PROTOCOLS else "http",
-               "decode": bool(data.get("decode")), "max_pages": _pages(data.get("max_pages"))}
+               "decode": bool(data.get("decode")), "max_pages": _pages(data.get("max_pages")),
+               "via_proxy": bool(data.get("via_proxy")), "direct_pages": _int(data.get("direct_pages"), 3, 0, 5000),
+               "page_delay": _float(data.get("page_delay"), 1.0, 0, 120)}
         try:
-            found, pages = await scraper.fetch_source(src)
+            found, pages, note = await scraper.fetch_source(src, page_limit=3)  # Vorschau: max. 3 Seiten
         except Exception as e:  # noqa: BLE001
             return JSONResponse({"error": f"Abruf fehlgeschlagen: {e}"}, status_code=502)
         sample = sorted(found)[:15]
-        return JSONResponse({"count": len(found), "pages": pages,
+        return JSONResponse({"count": len(found), "pages": pages, "note": note,
                              "sample": [f"{p}://{h}:{port}" for h, port, p in sample]})
 
     @authed

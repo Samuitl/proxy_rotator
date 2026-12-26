@@ -1,6 +1,7 @@
 """Sammelt Proxys von kostenlosen Listen im Hintergrund."""
 import asyncio
 import base64
+import random
 import binascii
 import ipaddress
 import logging
@@ -8,7 +9,8 @@ import re
 import time
 import urllib.request
 
-from .upstream import UA
+from .pool import Opts
+from .upstream import UA, http_get_via
 
 log = logging.getLogger("scraper")
 
@@ -73,7 +75,7 @@ def parse(text: str, default_proto: str):
 
 # Base64-kodierte (ggf. umgedrehte) Einträge, wie sie manche Seiten zur Verschleierung nutzen
 B64_TOKEN = re.compile(r"[A-Za-z0-9+/_-]{12,}={0,2}")
-MAX_PAGES = 100
+MAX_PAGES = 5000
 
 
 def _b64(token: str):
@@ -136,13 +138,15 @@ def fetch(url: str) -> str:
 
 
 class Scraper:
-    def __init__(self, db, settings, checker, geoip=None):
+    def __init__(self, db, settings, checker, geoip=None, pool=None):
+        self.pool = pool
         self.db = db
         self.s = settings
         self.checker = checker
         self.geoip = geoip
         self.wake = asyncio.Event()
-        self.status = {"running": False, "last_run": None, "next_run": None, "last_new": 0, "last_found": 0}
+        self.status = {"running": False, "last_run": None, "next_run": None, "last_new": 0, "last_found": 0,
+                       "current": {}}
 
     def seed(self):
         if self.db.scalar("SELECT COUNT(*) FROM sources") == 0:
@@ -153,34 +157,108 @@ class Scraper:
             else:
                 self.db.x("UPDATE sources SET url=?, last_error=NULL WHERE url=?", (new, old))
 
-    async def fetch_source(self, src):
-        """Holt alle Seiten einer Quelle und gibt (gefundene Proxys, Anzahl Seiten) zurück."""
+    async def _fetch_via_proxy(self, url, exclude):
+        """Seite über einen Proxy aus dem eigenen Pool laden (bis zu 4 verschiedene Proxys)."""
+        https = url.startswith("https://")
+        opts = Opts(rotate="request")
+        for _ in range(4):
+            p = self.pool.select(opts, "scraper", tunnel=https, exclude=exclude)
+            if not p:
+                break
+            exclude.add(p.id)
+            try:
+                st, _, body = await http_get_via(p, url, 25, max_body=MAX_BYTES)
+                if st == 200 and body:
+                    return body.decode("utf-8", "replace"), p
+            except (Exception, asyncio.TimeoutError):  # noqa: BLE001
+                continue  # nicht als Proxy-Fehler werten – die Seite kann einzelne Proxys auch blocken
+        return None, None
+
+    async def fetch_source(self, src, page_limit=None, on_page=None, wait_for_pool=0):
+        """Holt alle Seiten einer Quelle und gibt (gefundene Proxys, Anzahl Seiten, Hinweis) zurück.
+
+        Mit via_proxy werden nach den ersten direct_pages Seiten alle weiteren über Proxys aus dem
+        eigenen Pool geladen (pro Seite ein anderer). Gibt es noch keine, wird bis zu wait_for_pool Sekunden
+        gewartet (direkt geladene Seiten werden über on_page sofort gespeichert und vom Checker geprüft).
+        Danach wird abgebrochen statt direkt weiterzumachen; der Rest folgt beim nächsten Scrape.
+        """
         found = set()
         urls = page_urls(src["url"], src.get("max_pages") or 1)
-        pages = 0
+        if page_limit:
+            urls = urls[:page_limit]
+        via = bool(src.get("via_proxy")) and self.pool is not None
+        direct = max(0, int(src.get("direct_pages") or 0))
+        delay = max(0.0, float(src.get("page_delay") if src.get("page_delay") is not None else 1))
+        https = src["url"].startswith("https://")
+        pages, fails, note = 0, 0, None
         for i, url in enumerate(urls):
-            try:
-                text = await asyncio.to_thread(fetch, url)
-            except Exception:  # noqa: BLE001
-                if i == 0:
-                    raise
-                break  # Ende der Seiten erreicht (z. B. 404)
-            new = await asyncio.to_thread(parse_text, text, src["protocol"], bool(src.get("decode")))
-            new -= found
+            self.status["current"][src["url"]] = {"page": i + 1, "of": len(urls)}
+            use_proxy = via and i >= direct
+            if use_proxy and self.pool.count(Opts(), tunnel=https) == 0:
+                waited = 0
+                while waited < wait_for_pool and self.pool.count(Opts(), tunnel=https) == 0:
+                    self.status["current"][src["url"]] = {"page": i + 1, "of": len(urls), "waiting": True}
+                    await asyncio.sleep(15)
+                    waited += 15
+                if self.pool.count(Opts(), tunnel=https) == 0:
+                    note = f"nach {pages} Seite(n) angehalten: noch keine Proxys im Pool"
+                    break
+            tried = set()
+            text = None
+            for attempt in range(2):  # leere Seite über Proxy: einmal mit anderem Proxy gegenprüfen
+                if use_proxy:
+                    text, _ = await self._fetch_via_proxy(url, tried)
+                else:
+                    try:
+                        text = await asyncio.to_thread(fetch, url)
+                    except Exception:  # noqa: BLE001
+                        if i == 0:
+                            raise
+                        text = None
+                if text is None:
+                    break
+                new = await asyncio.to_thread(parse_text, text, src["protocol"], bool(src.get("decode")))
+                new -= found
+                if new or not use_proxy:
+                    break
+            if text is None:
+                fails += 1
+                if not use_proxy or fails >= 3:
+                    note = (f"nach {pages} Seite(n) beendet: Seite {i + 1} nicht ladbar"
+                            if use_proxy else None)
+                    break
+                continue
+            fails = 0
             pages += 1
             if not new:
-                break
+                break  # Ende der Liste
             found |= new
-            if i + 1 < len(urls):
-                await asyncio.sleep(1)  # Seite nicht überlasten
-        return found, pages
+            if on_page:
+                await on_page(new)
+            if i + 1 < len(urls) and delay:
+                await asyncio.sleep(delay * random.uniform(0.7, 1.3))  # Seite nicht überlasten
+        self.status["current"].pop(src["url"], None)
+        return found, pages, note
+
+    async def save(self, found, url):
+        rows = await asyncio.to_thread(self._build_rows, {k: url for k in found}, time.time())
+        await self.db.many_chunked(
+            "INSERT INTO proxies(host,port,protocol,source,first_seen,last_seen,geo_cc,prio,next_check) "
+            "VALUES(?,?,?,?,?,?,?,?,0) ON CONFLICT(host,port,protocol) "
+            "DO UPDATE SET last_seen=excluded.last_seen, geo_cc=COALESCE(proxies.geo_cc, excluded.geo_cc)",
+            rows)
+        self.checker.wake.set()
 
     async def scrape_source(self, src, alive):
         try:
-            found, _ = await self.fetch_source(src)
+            on_page = None
+            if src.get("via_proxy") or (src.get("max_pages") or 1) > 1:
+                async def on_page(new):  # Mehrseiten-Quellen laufend speichern, damit der Checker früh startet
+                    await self.save(new, src["url"])
+            found, pages, note = await self.fetch_source(src, on_page=on_page, wait_for_pool=600)
             n_alive = len(found & alive)
-            self.db.x("UPDATE sources SET last_fetch=?, last_count=?, last_alive=?, last_error=NULL WHERE id=?",
-                      (time.time(), len(found), n_alive, src["id"]))
+            self.db.x("UPDATE sources SET last_fetch=?, last_count=?, last_alive=?, last_error=? WHERE id=?",
+                      (time.time(), len(found), n_alive, note, src["id"]))
             return found
         except Exception as e:  # noqa: BLE001
             self.db.x("UPDATE sources SET last_fetch=?, last_error=? WHERE id=?",
@@ -209,26 +287,20 @@ class Scraper:
             alive = {(r["host"], r["port"], r["protocol"]) for r in
                      self.db.q("SELECT host, port, protocol FROM proxies WHERE status='alive'")}
             sem = asyncio.Semaphore(6)
-            merged = {}
+            before = self.db.scalar("SELECT COUNT(*) FROM proxies")
+            total = {"rows": 0}
 
             async def one(src):
                 async with sem:
-                    for key in await self.scrape_source(src, alive):
-                        merged.setdefault(key, src["url"])
+                    found = await self.scrape_source(src, alive)
+                await self.save(found, src["url"])  # sofort speichern, nicht auf alle Quellen warten
+                total["rows"] += len(found)
 
             await asyncio.gather(*(one(s) for s in sources))
             now = time.time()
-            before = self.db.scalar("SELECT COUNT(*) FROM proxies")
-            rows = await asyncio.to_thread(self._build_rows, merged, now)
-            merged.clear()
-            await self.db.many_chunked(
-                "INSERT INTO proxies(host,port,protocol,source,first_seen,last_seen,geo_cc,prio,next_check) "
-                "VALUES(?,?,?,?,?,?,?,?,0) ON CONFLICT(host,port,protocol) "
-                "DO UPDATE SET last_seen=excluded.last_seen, geo_cc=COALESCE(proxies.geo_cc, excluded.geo_cc)",
-                rows)
             new = self.db.scalar("SELECT COUNT(*) FROM proxies") - before
-            self.status.update(last_run=now, last_found=len(rows), last_new=new)
-            log.info("Scrape: %d Proxys gefunden, %d neu aus %d Quellen", len(rows), new, len(sources))
+            self.status.update(last_run=now, last_found=total["rows"], last_new=new)  # inkl. Duplikate
+            log.info("Scrape: %d Proxys gefunden, %d neu aus %d Quellen", total["rows"], new, len(sources))
             await self.checker.backfill_geo()
             self.checker.wake.set()
         finally:

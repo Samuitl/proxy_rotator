@@ -185,7 +185,9 @@
     </div>
     <div class="row mt">
       <label class="row hint"><input type="checkbox" id="sDecode"> Base64 / umgedreht dekodieren</label>
-      <label class="row hint">Seiten <input type="number" id="sPages" value="1" min="1" max="100" style="width:70px"></label>
+      <label class="row hint">Seiten <input type="number" id="sPages" value="1" min="1" max="5000" style="width:80px"></label>
+      <label class="row hint">Pause <input type="number" id="sDelay" value="1" min="0" max="120" step="0.5" style="width:60px"> s</label>
+      <label class="row hint"><input type="checkbox" id="sVia"> über eigene Proxys ab Seite <input type="number" id="sDirect" value="4" min="1" style="width:60px"></label>
       <span style="margin-left:auto" class="row">
         <button class="b" onclick="previewSource()">Vorschau</button>
         <button class="b primary" onclick="addSource()">Hinzufügen</button>
@@ -195,12 +197,13 @@
     <div id="sPreview" class="mt"></div>
     <div class="hint mt">Erkannt werden <code>ip:port</code>, <code>socks5://ip:port</code> und HTML-Tabellen mit IP- und Port-Spalten. Ein Schema in der Zeile überschreibt das Protokoll der Quelle.<br>
       <b>Dekodieren:</b> sucht Base64-Blöcke und probiert sie normal und umgedreht. Findet eine Quelle normal nichts, wird das automatisch versucht.<br>
+      <b>Über eigene Proxys:</b> Die Seiten vor der eingestellten Seite werden direkt geladen (Seite 1 = alles über Proxys), ab dort jeweils über einen anderen Proxy aus dem eigenen Pool. Sind noch keine geprüften Proxys da, wartet der Scraper bis zu 10 Minuten (die direkt gefundenen werden sofort geprüft) und macht sonst beim nächsten Durchlauf weiter – nie direkt weiter. Die Vorschau lädt höchstens 3 Seiten.<br>
       <b>Mehrere Seiten:</b> <code>{page}</code> (ab 1) oder <code>{page0}</code> (ab 0) in die URL schreiben, z. B. <code>…/liste?page={page}</code>. Es wird bis zur eingestellten Seitenzahl geblättert und abgebrochen, sobald eine Seite nichts Neues liefert.</div>
   </div>
   <div class="card mt">
     <div class="tablewrap">
       <table>
-        <thead><tr><th>Aktiv</th><th>URL</th><th>Protokoll</th><th>Dekodieren</th><th>Seiten</th><th>Zuletzt</th><th>Gefunden</th><th title="Davon beim letzten Scrape aktuell funktionierend">Aktiv</th><th>Fehler</th><th></th></tr></thead>
+        <thead><tr><th>Aktiv</th><th>URL</th><th>Protokoll</th><th>Dekodieren</th><th>Seiten</th><th title="Pause zwischen Seiten in Sekunden">Pause</th><th title="Ab welcher Seite über eigene Proxys">Über Proxys ab</th><th>Zuletzt</th><th>Gefunden</th><th title="Davon beim letzten Scrape aktuell funktionierend">Aktiv</th><th>Fehler</th><th></th></tr></thead>
         <tbody id="sBody"></tbody>
       </table>
     </div>
@@ -356,7 +359,9 @@ async function loadStats() {
   $('statusKv').innerHTML = [
     ['Eigene IP', ck.real_ip ? `<span class="mono">${esc(ck.real_ip)}</span>` : '<span class="err">unbekannt</span>'],
     ['Proxy-Port', `<span class="mono">${s.proxy_port}</span> · Login ${s.proxy_auth ? 'an' : '<span class="err">aus</span>'}`],
-    ['Letzter Scrape', sc.running ? 'läuft…' : `${ago(sc.last_run)} · ${num(sc.last_found)} gefunden, ${num(sc.last_new)} neu`],
+    ['Letzter Scrape', sc.running ? 'läuft…' + Object.entries(sc.current || {}).map(([u, c]) =>
+        `<div class="hint">${esc(u.replace(/^https?:\/\//, '').slice(0, 40))} · Seite ${c.page}/${c.of}${c.waiting ? ' · wartet auf Proxys' : ''}</div>`).join('')
+      : `${ago(sc.last_run)} · ${num(sc.last_found)} gefunden, ${num(sc.last_new)} neu`],
     ['Nächster Scrape', ago(sc.next_run)],
     ['Quellen', `${s.sources.enabled} aktiv${s.sources.errors ? ` · <span class="err">${s.sources.errors} mit Fehler</span>` : ''}`],
     ['GeoIP (offline)', s.geoip ? (s.geoip.loaded ? `${num(s.geoip.entries)} Bereiche · ${s.geoip.file_age_days} Tage alt` : `<span class="err">${esc(s.geoip.error || 'lädt…')}</span>`) +
@@ -473,7 +478,10 @@ async function loadSources() {
     <td class="wrap mono"><a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">${esc(s.url)}</a></td>
     <td><select onchange="patchSource(${s.id}, {protocol: this.value})">${['http','socks4','socks5'].map(p => `<option ${p === s.protocol ? 'selected' : ''}>${p}</option>`).join('')}</select></td>
     <td><input type="checkbox" ${s.decode ? 'checked' : ''} onchange="patchSource(${s.id}, {decode: this.checked})"></td>
-    <td><input type="number" min="1" max="100" value="${s.max_pages || 1}" style="width:60px" onchange="patchSource(${s.id}, {max_pages: Number(this.value)})"></td>
+    <td><input type="number" min="1" max="5000" value="${s.max_pages || 1}" style="width:70px" onchange="patchSource(${s.id}, {max_pages: Number(this.value)})"></td>
+    <td><input type="number" min="0" max="120" step="0.5" value="${s.page_delay ?? 1}" style="width:55px" onchange="patchSource(${s.id}, {page_delay: Number(this.value)})"></td>
+    <td class="row" style="flex-wrap:nowrap"><input type="checkbox" ${s.via_proxy ? 'checked' : ''} title="über eigene Proxys" onchange="patchSource(${s.id}, {via_proxy: this.checked})">
+        <span class="hint">Seite</span><input type="number" min="1" value="${(s.direct_pages ?? 3) + 1}" style="width:55px" title="Erste Seite, die über Proxys geladen wird" onchange="patchSource(${s.id}, {direct_pages: Math.max(0, Number(this.value) - 1)})"></td>
     <td>${ago(s.last_fetch)}</td>
     <td>${s.last_count == null ? '–' : num(s.last_count)}</td>
     <td>${s.last_alive == null || !s.last_count ? '–' : `${num(s.last_alive)} <span class="hint">(${(s.last_alive / s.last_count * 100).toFixed(s.last_alive / s.last_count < 0.01 ? 2 : 1)} %)</span>`}</td>
@@ -482,11 +490,12 @@ async function loadSources() {
   </tr>`).join('');
 }
 function sourceForm() {
-  return { url: $('sUrl').value.trim(), protocol: $('sProto').value, decode: $('sDecode').checked, max_pages: Number($('sPages').value) || 1 };
+  return { url: $('sUrl').value.trim(), protocol: $('sProto').value, decode: $('sDecode').checked, max_pages: Number($('sPages').value) || 1,
+           page_delay: Number($('sDelay').value), via_proxy: $('sVia').checked, direct_pages: Math.max(0, (Number($('sDirect').value) || 1) - 1) };
 }
 async function addSource() {
   try { await api('/api/sources', { method: 'POST', body: JSON.stringify(sourceForm()) });
-        $('sUrl').value = ''; $('sDecode').checked = false; $('sPages').value = 1; $('sPreview').innerHTML = '';
+        $('sUrl').value = ''; $('sDecode').checked = false; $('sPages').value = 1; $('sVia').checked = false; $('sPreview').innerHTML = '';
         loadSources(); toast('Quelle hinzugefügt'); }
   catch (e) { toast(e.message); }
 }
@@ -496,6 +505,7 @@ async function previewSource() {
   try {
     const r = await api('/api/sources/preview', { method: 'POST', body: JSON.stringify(sourceForm()) });
     box.innerHTML = `<div><b>${num(r.count)}</b> Proxys auf ${r.pages} Seite(n) gefunden${r.count ? ':' : ' – evtl. „Dekodieren“ oder eine andere URL probieren.'}</div>` +
+      (r.note ? `<div class="hint">${esc(r.note)}</div>` : '') +
       (r.sample.length ? `<pre class="use mt">${r.sample.map(esc).join('\n')}${r.count > r.sample.length ? '\n…' : ''}</pre>` : '');
   } catch (e) { box.innerHTML = `<span class="err">${esc(e.message)}</span>`; }
 }
