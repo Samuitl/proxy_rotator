@@ -104,6 +104,7 @@ Das Land der Host-IP ist eine Schätzung vor der Prüfung. Maßgeblich für `cou
 | `DATA_DIR` | `/data` | SQLite-Datenbank und Secrets (Volume) |
 | `LOG_LEVEL` | INFO | |
 | `GEOIP_URL` | – | Eigene Quelle für die Offline-GeoIP-CSV |
+| `DISABLE_UVLOOP` | – | `1` = Standard-asyncio statt uvloop verwenden (zur Fehlersuche) |
 
 Alle anderen Einstellungen werden im Dashboard geändert und in der Datenbank gespeichert.
 
