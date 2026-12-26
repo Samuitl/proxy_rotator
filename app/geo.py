@@ -11,8 +11,9 @@ CACHE_DAYS = 14
 
 
 class Geo:
-    def __init__(self, db):
+    def __init__(self, db, geoip=None):
         self.db = db
+        self.geoip = geoip
         self.last_error = None
         self._lock = asyncio.Lock()
         self._next_allowed = 0.0
@@ -38,7 +39,15 @@ class Geo:
             self._apply_cache()
             ips = [r["exit_ip"] for r in self.db.q(
                 "SELECT DISTINCT exit_ip FROM proxies WHERE exit_ip IS NOT NULL AND country_code IS NULL "
-                "AND status='alive' LIMIT 2000")]
+                "AND status='alive' LIMIT 5000")]
+            if self.geoip and self.geoip.ready:  # zuerst offline – schnell und ohne Limit
+                rows, rest = [], []
+                for ip in ips:
+                    cc = self.geoip.lookup(ip)
+                    (rows.append((cc, cc, ip)) if cc else rest.append(ip))
+                self.db.many("UPDATE proxies SET country_code=?, country=? WHERE exit_ip=? "
+                             "AND country_code IS NULL", rows)
+                ips = rest[:2000]
             for i in range(0, len(ips), 100):
                 wait = self._next_allowed - time.time()
                 if wait > 0:

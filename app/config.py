@@ -62,10 +62,14 @@ DEFAULTS = {
     # Hintergrundjobs
     "scrape_interval_min": 30,
     "recheck_interval_min": 15,
-    "check_concurrency": 150,
+    "check_concurrency": 200,          # volle Prüfungen gleichzeitig
     "check_timeout_s": 10,
+    "prefilter_concurrency": 1500,     # schnelle TCP-Vortests gleichzeitig
+    "prefilter_timeout_s": 2.5,
     "dead_after_fails": 3,
-    "purge_dead_after_h": 12,
+    "dead_backoff_h": [24, 72, 168],   # tote Proxys erst nach 1, 3, 7 Tagen erneut prüfen
+    "purge_unlisted_days": 7,          # nicht mehr gelistete, inaktive Proxys löschen
+    "preferred_countries": ["AT"],     # zuerst prüfen (Land der Host-IP laut Offline-GeoIP)
     # IP-Checker
     "judges": [
         {"url": "http://httpbin.org/get", "type": "httpbin"},
@@ -122,6 +126,15 @@ class Settings:
                         raise ValueError("ungültig")
                 elif k in ("default_countries", "exclude_countries"):
                     v = _countries(v)
+                elif k == "preferred_countries":
+                    v = _countries(v)
+                elif k == "dead_backoff_h":
+                    if isinstance(v, str):
+                        v = [x for x in v.replace(";", ",").replace(" ", ",").split(",") if x.strip()]
+                    v = [float(x) for x in v]
+                    v = [int(x) if x == int(x) else x for x in v]
+                    if not v or any(x <= 0 for x in v):
+                        raise ValueError("Liste positiver Stunden, z. B. 24, 72, 168")
                 elif k == "allowed_protocols":
                     v = [p for p in v if p in PROTOCOLS]
                     if not v:
@@ -157,3 +170,16 @@ class Settings:
             self.db.x("INSERT INTO settings(key,value) VALUES(?,?) "
                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, json.dumps(v)))
         return {}
+
+
+def prio_sql(settings):
+    """SQL-Ausdruck für die Priorität nicht-aktiver Proxys (1 = bevorzugtes Land, 2 = sonstige)."""
+    pref = list(settings.preferred_countries)
+    if not pref:
+        return "2", []
+    return f"CASE WHEN geo_cc IN ({','.join('?' * len(pref))}) THEN 1 ELSE 2 END", pref
+
+
+def backoff_seconds(settings, streak: int) -> float:
+    steps = settings.dead_backoff_h or [24]
+    return steps[min(max(streak, 1), len(steps)) - 1] * 3600

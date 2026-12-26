@@ -1,6 +1,8 @@
 """Pool der geprüften Proxys und Rotationslogik."""
 import random
 import time
+
+from .config import backoff_seconds, prio_sql
 from dataclasses import dataclass, field
 
 ANON_RANK = {"transparent": 0, "anonymous": 1, "elite": 2}
@@ -191,7 +193,10 @@ class Pool:
         p.fails += 1
         self.db.x("UPDATE proxies SET req_fail=req_fail+1 WHERE id=?", (p.id,))
         if p.fails >= max(1, self.s.dead_after_fails):
-            self.db.x("UPDATE proxies SET status='dead', check_fails=check_fails+1 WHERE id=?", (p.id,))
+            expr, args = prio_sql(self.s)
+            self.db.x(f"UPDATE proxies SET status='dead', check_fails=check_fails+1, dead_streak=1, "
+                      f"last_checked=?, next_check=?, prio={expr} WHERE id=?",
+                      (time.time(), time.time() + backoff_seconds(self.s, 1), *args, p.id))
             self.items.pop(p.id, None)
 
     def stats(self):
