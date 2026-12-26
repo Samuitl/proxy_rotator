@@ -123,6 +123,7 @@
     <div class="card">
       <h3>Checker</h3>
       <div class="kv" id="checkerKv"></div>
+      <div class="row mt" id="switches"></div>
     </div>
     <div class="card">
       <h3>Bevorzugte Länder</h3>
@@ -240,6 +241,19 @@
     </div>
   </div>
   <div class="card mt">
+    <h3>Zeitfenster (z. B. nachts stärker arbeiten)</h3>
+    <div class="form">
+      <label class="row hint" style="align-self:end"><input type="checkbox" data-k="schedule_enabled"> Zeitfenster aktiv</label>
+      <label class="f">Zeitfenster<input data-k="schedule_windows" data-type="list" placeholder="23:00-06:00, 12:00-13:00"></label>
+      <label class="f">Zeitzone<input data-k="timezone" placeholder="Europe/Vienna"></label>
+      <label class="f">Vortest parallel im Fenster<input type="number" data-k="window_prefilter_concurrency" min="1"></label>
+      <label class="f">Volle Prüfungen parallel im Fenster<input type="number" data-k="window_check_concurrency" min="1"></label>
+      <label class="row hint" style="align-self:end"><input type="checkbox" data-k="outside_window_pause_checker"> außerhalb nicht prüfen</label>
+      <label class="row hint" style="align-self:end"><input type="checkbox" data-k="scrape_only_in_window"> automatisch nur im Fenster scrapen</label>
+    </div>
+    <div class="hint mt">Im Zeitfenster gelten die Werte „im Fenster“, außerhalb die normalen Werte darunter. Fenster über Mitternacht (z. B. 23:00-06:00) sind möglich, gleiche Start- und Endzeit heißt ganztägig. „Jetzt scrapen“ funktioniert immer, auch außerhalb.</div>
+  </div>
+  <div class="card mt">
     <h3>Scraper &amp; Checker</h3>
     <div class="form">
       <label class="f">Scrape-Intervall (Min.)<input type="number" data-k="scrape_interval_min" min="1"></label>
@@ -352,7 +366,8 @@ async function loadStats() {
   $('kReqS').textContent = `${t.total ? Math.round(t.ok / t.total * 100) : 0} % erfolgreich · ${t.active} offen`;
   $('kBytes').textContent = bytes(t.bytes_down);
   $('kBytesS').textContent = `↑ ${bytes(t.bytes_up)} gesendet`;
-  $('hdrStatus').textContent = `${num(c.alive)} aktiv · Modus: ${({request:'pro Anfrage', time:'zeitbasiert', sticky:'sticky'})[s.rotation_mode]}`;
+  $('hdrStatus').textContent = `${num(c.alive)} aktiv · Modus: ${({request:'pro Anfrage', time:'zeitbasiert', sticky:'sticky'})[s.rotation_mode]}` +
+    (s.checker.paused ? ' · ⏸ Checker' : '') + (s.scraper.paused ? ' · ⏸ Scraper' : '') + (s.checker.boost ? ' · 🌙 Zeitfenster' : '');
   chart(t.series);
 
   const sc = s.scraper, ck = s.checker;
@@ -362,7 +377,7 @@ async function loadStats() {
     ['Letzter Scrape', sc.running ? 'läuft…' + Object.entries(sc.current || {}).map(([u, c]) =>
         `<div class="hint">${esc(u.replace(/^https?:\/\//, '').slice(0, 40))} · Seite ${c.page}/${c.of}${c.waiting ? ' · wartet auf Proxys' : ''}</div>`).join('')
       : `${ago(sc.last_run)} · ${num(sc.last_found)} gefunden, ${num(sc.last_new)} neu`],
-    ['Nächster Scrape', ago(sc.next_run)],
+    ['Nächster Scrape', sc.paused ? `<span class="err">pausiert</span> <span class="hint">(${esc(sc.paused_reason || '')})</span>` : ago(sc.next_run)],
     ['Quellen', `${s.sources.enabled} aktiv${s.sources.errors ? ` · <span class="err">${s.sources.errors} mit Fehler</span>` : ''}`],
     ['GeoIP (offline)', s.geoip ? (s.geoip.loaded ? `${num(s.geoip.entries)} Bereiche · ${s.geoip.file_age_days} Tage alt` : `<span class="err">${esc(s.geoip.error || 'lädt…')}</span>`) +
        ` <button class="b sm" onclick="act('geoip-update')">aktualisieren</button>` : '–'],
@@ -371,8 +386,15 @@ async function loadStats() {
     ['Laufzeit', dur(Math.round(s.uptime))],
   ].map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join('');
   const q = s.queue, passRate = ck.prefilter_total ? Math.round(ck.prefilter_pass / ck.prefilter_total * 1000) / 10 : 0;
+  $('switches').innerHTML =
+    `<button class="b ${ck.paused && ck.paused_reason === 'manuell pausiert' ? 'primary' : ''}" onclick="act('${s.switches.checker_paused ? 'resume' : 'pause'}-checker')">${s.switches.checker_paused ? '▶ Checker fortsetzen' : '⏸ Checker pausieren'}</button>
+     <button class="b ${s.switches.scraper_paused ? 'primary' : ''}" onclick="act('${s.switches.scraper_paused ? 'resume' : 'pause'}-scraper')">${s.switches.scraper_paused ? '▶ Scraper fortsetzen' : '⏸ Scraper pausieren'}</button>`;
   $('checkerKv').innerHTML = [
-    ['Status', ck.running ? '<span class="b-ok">prüft</span>' : 'wartet auf fällige Proxys'],
+    ['Status', ck.paused ? `<span class="err">pausiert</span> <span class="hint">(${esc(ck.paused_reason || '')})</span>`
+      : (ck.running ? '<span class="b-ok">prüft</span>' : 'wartet auf fällige Proxys')],
+    ['Profil', !ck.schedule || !ck.schedule.enabled ? 'normal (keine Zeitfenster)'
+      : ck.boost ? `<b>Zeitfenster aktiv</b> bis ${esc(ck.schedule.until)} · ${num(ck.workers.prefilter)} Vortests / ${num(ck.workers.check)} Prüfungen`
+      : `normal · nächstes Zeitfenster ab ${esc(ck.schedule.next || '–')}`],
     ['Prüfrate', `${num(ck.rate)} / s`],
     ['In Arbeit', `Vortest ${num(ck.tcp_busy)} · volle Prüfung ${num(ck.full_busy)} · Puffer ${num(ck.queued)}`],
     ['Vortest bestanden', `${passRate} % von ${num(ck.prefilter_total)}`],
@@ -420,7 +442,8 @@ async function act(a) {
   if (a === 'retry-dead' && !confirmBox('Alle toten Proxys sofort erneut prüfen? Bei sehr vielen Einträgen dauert das lange.')) return;
   const r = await api('/api/actions/' + a, { method: 'POST' });
   toast({ scrape: 'Scrape gestartet', recheck: 'Neuprüfung gestartet', 'retry-dead': `${r.count} Proxys erneut in der Warteschlange`,
-          'purge-dead': `${r.count} gelöscht`, 'retry-preferred': `${num(r.count)} Proxys aus bevorzugten Ländern fällig`, 'geoip-update': 'GeoIP-Update gestartet', 'reset-sessions': 'Zuordnungen zurückgesetzt' }[a] || 'OK');
+          'purge-dead': `${r.count} gelöscht`, 'retry-preferred': `${num(r.count)} Proxys aus bevorzugten Ländern fällig`, 'geoip-update': 'GeoIP-Update gestartet', 'pause-checker': 'Checker pausiert', 'resume-checker': 'Checker läuft wieder',
+          'pause-scraper': 'Scraper pausiert', 'resume-scraper': 'Scraper läuft wieder', 'reset-sessions': 'Zuordnungen zurückgesetzt' }[a] || 'OK');
   setTimeout(() => current === 'overview' ? loadStats() : current === 'sources' ? loadSources() : null, 800);
 }
 function confirmBox(msg) { return window.confirm(msg); }
@@ -517,7 +540,8 @@ async function loadSettings() {
   const s = await api('/api/settings');
   document.querySelectorAll('[data-k]').forEach(el => {
     const v = s[el.dataset.k];
-    el.value = el.dataset.type === 'list' ? (v || []).join(', ') : v;
+    if (el.type === 'checkbox') el.checked = !!v;
+    else el.value = el.dataset.type === 'list' ? (v || []).join(', ') : v;
   });
   document.querySelectorAll('#protoChecks input').forEach(c => c.checked = s.allowed_protocols.includes(c.value));
   $('judges').value = s.judges.map(j => `${j.type} ${j.url}`).join('\n');
@@ -527,7 +551,7 @@ async function saveSettings() {
   const data = {};
   document.querySelectorAll('[data-k]').forEach(el => {
     const k = el.dataset.k;
-    data[k] = el.dataset.type === 'list' ? el.value : (el.type === 'number' ? Number(el.value) : el.value);
+    data[k] = el.type === 'checkbox' ? el.checked : el.dataset.type === 'list' ? el.value : (el.type === 'number' ? Number(el.value) : el.value);
   });
   data.allowed_protocols = [...document.querySelectorAll('#protoChecks input:checked')].map(c => c.value);
   data.judges = $('judges').value.split('\n').map(l => l.trim()).filter(Boolean).map(l => { const [type, url] = l.split(/\s+/); return { type, url }; });

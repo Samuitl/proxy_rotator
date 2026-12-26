@@ -1,4 +1,5 @@
 starlette>=0.40
 uvicorn>=0.30
 itsdangerous>=2.1
+tzdata
 uvloop>=0.19; sys_platform != "win32"

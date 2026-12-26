@@ -9,6 +9,7 @@ import re
 import time
 import urllib.request
 
+from .config import workload
 from .pool import Opts
 from .upstream import UA, http_get_via
 
@@ -145,7 +146,9 @@ class Scraper:
         self.checker = checker
         self.geoip = geoip
         self.wake = asyncio.Event()
-        self.status = {"running": False, "last_run": None, "next_run": None, "last_new": 0, "last_found": 0,
+        self._manual = False
+        self.status = {"paused": False, "paused_reason": None,
+                       "running": False, "last_run": None, "next_run": None, "last_new": 0, "last_found": 0,
                        "current": {}}
 
     def seed(self):
@@ -192,6 +195,9 @@ class Scraper:
         https = src["url"].startswith("https://")
         pages, fails, note = 0, 0, None
         for i, url in enumerate(urls):
+            if self.s.scraper_paused and not page_limit:
+                note = f"nach {pages} Seite(n) angehalten: Scraper pausiert"
+                break
             self.status["current"][src["url"]] = {"page": i + 1, "of": len(urls)}
             use_proxy = via and i >= direct
             if use_proxy and self.pool.count(Opts(), tunnel=https) == 0:
@@ -306,19 +312,31 @@ class Scraper:
         finally:
             self.status["running"] = False
 
+    def trigger(self):
+        """Manueller Scrape (Knopf im Dashboard) – läuft auch, wenn automatische Scrapes gerade nicht dürfen."""
+        self._manual = True
+        self.wake.set()
+
     async def run(self):
         self.seed()
         while True:
-            try:
-                await self.scrape_all()
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001
-                log.exception("Scraper-Fehler")
+            w = workload(self.s)
             interval = max(1, self.s.scrape_interval_min) * 60
-            self.status["next_run"] = time.time() + interval
-            try:
-                await asyncio.wait_for(self.wake.wait(), interval)
+            last = self.status["last_run"]
+            due = last is None or time.time() - last >= interval
+            manual, self._manual = self._manual, False
+            self.status.update(paused=not w["scrape_allowed"], paused_reason=w["scraper_reason"])
+            if manual or (w["scrape_allowed"] and due):
+                try:
+                    await self.scrape_all()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    log.exception("Scraper-Fehler")
+                last = self.status["last_run"] or time.time()
+            self.status["next_run"] = (last + interval) if (w["scrape_allowed"] and last) else None
+            try:  # jede Minute neu bewerten (Zeitfenster, Schalter), sofort bei manuellem Start
+                await asyncio.wait_for(self.wake.wait(), 60)
             except asyncio.TimeoutError:
                 pass
             self.wake.clear()

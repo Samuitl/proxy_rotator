@@ -85,11 +85,16 @@ def create_app(ctx):
             "checker": {**checker.status, "real_ip": checker.real_ip, "geo_error": checker.geo.last_error,
                         "geo_busy": checker.geo.busy},
             "geoip": geoip.status if geoip else None,
-            "scraper": scraper.status,
+            "scraper": {**scraper.status, **_scraper_live()},
             "uptime": time.time() - stats.started,
             "proxy_port": config.PROXY_PORT, "proxy_auth": bool(config.PROXY_PASSWORD),
             "rotation_mode": settings.rotation_mode,
+            "switches": {"checker_paused": settings.checker_paused, "scraper_paused": settings.scraper_paused},
         })
+
+    def _scraper_live():
+        w = config.workload(settings)
+        return {"paused": not w["scrape_allowed"], "paused_reason": w["scraper_reason"]}
 
     def _db_stats():
         now = time.time()
@@ -268,7 +273,11 @@ def create_app(ctx):
     async def api_action(request):
         action = request.path_params["action"]
         if action == "scrape":
-            scraper.wake.set()
+            scraper.trigger()
+        elif action in ("pause-checker", "resume-checker", "pause-scraper", "resume-scraper"):
+            what = "checker_paused" if action.endswith("checker") else "scraper_paused"
+            settings.update({what: action.startswith("pause")})
+            (checker.wake if what == "checker_paused" else scraper.wake).set()
         elif action == "recheck":
             db.x("UPDATE proxies SET next_check=0 WHERE status='alive'")
             checker.wake.set()
