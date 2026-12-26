@@ -8,7 +8,7 @@ import time
 import urllib.request
 from collections import deque
 
-from .config import backoff_seconds, prio_sql
+from .config import backoff_seconds, prio_sql, workload
 
 from .pool import Proxy
 from .upstream import http_get_via
@@ -87,9 +87,12 @@ class Checker:
         self._tcp_workers, self._full_workers = [], []
         self._done_log = deque()       # Zeitstempel erledigter Prüfungen (Rate)
         self._last_reload = 0.0
+        self._paused = False
+        self._targets = {"prefilter": settings.prefilter_concurrency, "check": settings.check_concurrency}
         self.status = {"running": False, "checked_total": 0, "alive_found": 0, "prefilter_total": 0,
                        "prefilter_pass": 0, "tcp_busy": 0, "full_busy": 0, "rate": 0.0,
-                       "queued": 0, "last_flush": None}
+                       "queued": 0, "last_flush": None,
+                       "paused": False, "paused_reason": None, "boost": False, "workers": {}}
 
     def _fetch_real_ip(self):
         for url in REAL_IP_URLS:
@@ -219,9 +222,13 @@ class Checker:
     async def _feeder(self):
         while True:
             try:
-                low = max(200, self.s.prefilter_concurrency * 2)
+                if self._paused:
+                    await asyncio.sleep(2)
+                    continue
+                pre = max(1, self._targets["prefilter"])
+                low = max(200, pre * 2)
                 if self.q_tcp.qsize() < low:
-                    rows = await asyncio.to_thread(self._lease, max(500, self.s.prefilter_concurrency * 4))
+                    rows = await asyncio.to_thread(self._lease, max(500, pre * 4))
                     if not rows:
                         self.status["running"] = self.status["tcp_busy"] + self.status["full_busy"] > 0
                         try:
@@ -285,6 +292,16 @@ class Checker:
         w.close()
         return True
 
+    def _drain(self):
+        """Beim Pausieren: wartende Einträge freigeben, damit sie nach dem Fortsetzen sofort wieder fällig sind."""
+        ids = []
+        for q in (self.q_tcp, self.q_full):
+            while not q.empty():
+                ids.append(q.get_nowait()["id"])
+        if ids:
+            now = time.time()
+            self.db.many("UPDATE proxies SET next_check=? WHERE id=?", [(now, i) for i in ids])
+
     def _scale(self, workers, target, factory):
         while len(workers) < target:
             workers.append(asyncio.create_task(factory()))
@@ -294,8 +311,25 @@ class Checker:
     async def _supervisor(self):
         while True:
             await self.refresh_real_ip()
-            self._scale(self._tcp_workers, max(1, self.s.prefilter_concurrency), self._tcp_worker)
-            self._scale(self._full_workers, max(1, self.s.check_concurrency), self._full_worker)
+            w = workload(self.s)
+            if w["checker_paused"]:
+                if not self._paused:
+                    log.info("Checker pausiert (%s)", w["checker_reason"])
+                self._paused = True
+                self._scale(self._tcp_workers, 0, self._tcp_worker)
+                self._scale(self._full_workers, 0, self._full_worker)
+                await asyncio.to_thread(self._drain)
+            else:
+                if self._paused:
+                    log.info("Checker läuft wieder")
+                    self.wake.set()
+                self._paused = False
+                self._targets = {"prefilter": max(1, w["prefilter"]), "check": max(1, w["check"])}
+                self._scale(self._tcp_workers, self._targets["prefilter"], self._tcp_worker)
+                self._scale(self._full_workers, self._targets["check"], self._full_worker)
+            self.status.update(paused=self._paused, paused_reason=w["checker_reason"], boost=w["boost"],
+                               schedule=w["schedule"],
+                               workers={"prefilter": len(self._tcp_workers), "check": len(self._full_workers)})
             self.status["rate"] = self._rate()
             self.status["queued"] = self.q_tcp.qsize() + self.q_full.qsize()
             await self.flush()
@@ -364,7 +398,8 @@ class Checker:
     async def run(self):
         await self.refresh_real_ip(force=True)
         self.q_tcp = asyncio.Queue()
-        self.q_full = asyncio.Queue(maxsize=max(500, self.s.check_concurrency * 4))
+        self.q_full = asyncio.Queue(maxsize=max(500, self.s.check_concurrency * 4,
+                                                self.s.window_check_concurrency * 4))
         feeder = asyncio.create_task(self._feeder())
         try:
             while True:

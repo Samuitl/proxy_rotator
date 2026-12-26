@@ -2,7 +2,10 @@
 import json
 import logging
 import os
+import re
 import secrets
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 log = logging.getLogger("config")
 
@@ -70,6 +73,17 @@ DEFAULTS = {
     "dead_backoff_h": [24, 72, 168],   # tote Proxys erst nach 1, 3, 7 Tagen erneut prüfen
     "purge_unlisted_days": 7,          # nicht mehr gelistete, inaktive Proxys löschen
     "preferred_countries": ["AT"],     # zuerst prüfen (Land der Host-IP laut Offline-GeoIP)
+    # Schalter
+    "checker_paused": False,
+    "scraper_paused": False,
+    # Zeitfenster, in denen stärker gearbeitet werden darf (z. B. nachts)
+    "schedule_enabled": False,
+    "schedule_windows": ["23:00-06:00"],
+    "timezone": "Europe/Vienna",
+    "window_prefilter_concurrency": 3000,
+    "window_check_concurrency": 400,
+    "outside_window_pause_checker": False,  # außerhalb der Zeitfenster gar nicht prüfen
+    "scrape_only_in_window": False,         # automatische Scrapes nur in den Zeitfenstern
     # IP-Checker
     "judges": [
         {"url": "http://httpbin.org/get", "type": "httpbin"},
@@ -126,6 +140,11 @@ class Settings:
                         raise ValueError("ungültig")
                 elif k in ("default_countries", "exclude_countries"):
                     v = _countries(v)
+                elif k == "schedule_windows":
+                    v = parse_windows(v)
+                elif k == "timezone":
+                    ZoneInfo(str(v))
+                    v = str(v)
                 elif k == "preferred_countries":
                     v = _countries(v)
                 elif k == "dead_backoff_h":
@@ -151,7 +170,7 @@ class Settings:
                         raise ValueError("mindestens ein Judge")
                     v = js
                 elif isinstance(d, bool):
-                    v = bool(v)
+                    v = v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "on", "ja", "yes")
                 elif isinstance(d, int):
                     v = int(v)
                     if v < 0:
@@ -161,7 +180,7 @@ class Settings:
                 elif isinstance(d, str):
                     v = str(v)
                 new[k] = v
-            except (ValueError, TypeError, AttributeError) as e:
+            except (ValueError, TypeError, AttributeError, KeyError) as e:
                 errors[k] = str(e)
         if errors:
             return errors
@@ -183,3 +202,78 @@ def prio_sql(settings):
 def backoff_seconds(settings, streak: int) -> float:
     steps = settings.dead_backoff_h or [24]
     return steps[min(max(streak, 1), len(steps)) - 1] * 3600
+
+
+_WIN = re.compile(r"^\s*(\d{1,2})(?::(\d{2}))?\s*-\s*(\d{1,2})(?::(\d{2}))?\s*$")
+
+
+def parse_windows(v):
+    """'23:00-06:00, 12-13' oder Liste → ['23:00-06:00', '12:00-13:00']"""
+    items = v if isinstance(v, list) else re.split(r"[,;\n]+", str(v))
+    out = []
+    for it in items:
+        it = str(it).strip()
+        if not it:
+            continue
+        m = _WIN.match(it)
+        if not m:
+            raise ValueError(f"Format HH:MM-HH:MM erwartet: {it!r}")
+        h1, m1, h2, m2 = int(m[1]), int(m[2] or 0), int(m[3]), int(m[4] or 0)
+        if not (0 <= h1 <= 24 and 0 <= h2 <= 24 and m1 < 60 and m2 < 60):
+            raise ValueError(f"ungültige Uhrzeit: {it!r}")
+        out.append(f"{h1 % 24:02d}:{m1:02d}-{h2 % 24:02d}:{m2:02d}")
+    return out
+
+
+def _minutes(hhmm):
+    h, m = hhmm.split(":")
+    return int(h) * 60 + int(m)
+
+
+def schedule_state(settings, now=None):
+    """Ist gerade ein Zeitfenster aktiv? Liefert auch, bis wann bzw. ab wann."""
+    st = {"enabled": bool(settings.schedule_enabled), "in_window": False, "until": None, "next": None}
+    wins = settings.schedule_windows or []
+    if not st["enabled"] or not wins:
+        return st
+    try:
+        tz = ZoneInfo(settings.timezone)
+    except Exception:  # noqa: BLE001
+        tz = ZoneInfo("UTC")
+    local = now or datetime.now(tz)
+    cur = local.hour * 60 + local.minute
+    starts = []
+    for w in wins:
+        a, b = (_minutes(x) for x in w.split("-"))
+        inside = (a == b) or (a < b and a <= cur < b) or (a > b and (cur >= a or cur < b))
+        if inside:
+            st["in_window"] = True
+            st["until"] = "rund um die Uhr" if a == b else w.split("-")[1]
+        starts.append((a - cur) % 1440 or 1440)
+    if not st["in_window"]:
+        nxt = local + timedelta(minutes=min(starts))
+        st["next"] = nxt.strftime("%H:%M")
+    return st
+
+
+def workload(settings):
+    """Was Checker und Scraper gerade dürfen (Schalter + Zeitfenster)."""
+    sch = schedule_state(settings)
+    boost = sch["in_window"]
+    reason = None
+    if settings.checker_paused:
+        reason = "manuell pausiert"
+    elif sch["enabled"] and not boost and settings.outside_window_pause_checker:
+        reason = "außerhalb der Zeitfenster"
+    return {
+        "schedule": sch,
+        "boost": boost,
+        "checker_paused": reason is not None,
+        "checker_reason": reason,
+        "prefilter": settings.window_prefilter_concurrency if boost else settings.prefilter_concurrency,
+        "check": settings.window_check_concurrency if boost else settings.check_concurrency,
+        "scrape_allowed": not settings.scraper_paused and not (sch["enabled"] and settings.scrape_only_in_window
+                                                               and not boost),
+        "scraper_reason": "manuell pausiert" if settings.scraper_paused else (
+            "nur im Zeitfenster" if sch["enabled"] and settings.scrape_only_in_window and not boost else None),
+    }

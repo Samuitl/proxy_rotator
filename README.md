@@ -73,6 +73,14 @@ Fällt ein Proxy aus, wird automatisch der nächste genommen (`max_retries`). Na
 
 Im Tab „Quellen“ zeigt die Spalte **Aktiv**, wie viele Proxys einer Quelle gerade funktionieren. Quellen mit 0 % kannst du abschalten.
 
+### Pausieren und Zeitfenster
+
+- **Schalter** in der Übersicht (Karte „Checker“): **Checker pausieren/fortsetzen** und **Scraper pausieren/fortsetzen**. Die Schalter wirken sofort und bleiben auch nach einem Neustart erhalten. Beim Pausieren werden wartende Einträge freigegeben und nach dem Fortsetzen sofort weiter geprüft. Ein pausierter Scraper bricht auch lange Mehrseiten-Quellen nach der aktuellen Seite ab. „Jetzt scrapen“ funktioniert trotzdem.
+- **Zeitfenster** (Einstellungen): In den Fenstern (z. B. `23:00-06:00`, mehrere mit Komma, über Mitternacht möglich, gleiche Start- und Endzeit heißt ganztägig) gelten eigene, höhere Werte für Vortests und volle Prüfungen. Außerhalb gelten die normalen Werte. Optional:
+  - **außerhalb nicht prüfen**: Der Checker läuft nur in den Fenstern.
+  - **automatisch nur im Fenster scrapen**: Geplante Scrapes laufen nur in den Fenstern, manuelle jederzeit.
+  Maßgeblich ist die eingestellte Zeitzone (Standard `Europe/Vienna`), unabhängig von der Zeitzone des Containers.
+
 ### Offline-GeoIP
 
 Beim Start wird eine freie IPv4-Länderdatenbank nach `/data/geoip-country-ipv4.csv` geladen und wöchentlich erneuert. Standard ist DB-IP Lite über [sapics/ip-location-db](https://github.com/sapics/ip-location-db) mit mehreren Ausweichquellen. Die DB-IP-Daten stehen unter CC BY 4.0, IP-Geolocation by [DB-IP](https://db-ip.com). Eine eigene Quelle setzt du über `GEOIP_URL` (CSV `start,end,cc` als IPs oder Zahlen). Du kannst die Datei auch selbst ins Volume legen.
