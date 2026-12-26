@@ -137,7 +137,7 @@ async def read_response(r, max_body=512 * 1024):
 _SSL_CTX = ssl.create_default_context()
 
 
-async def http_get_via(p, url: str, timeout: float):
+async def http_get_via(p, url: str, timeout: float, max_body: int = 512 * 1024):
     """GET url über Proxy p. Gibt (status, headers, body) zurück."""
     async def run():
         u = urlsplit(url)
@@ -158,7 +158,7 @@ async def http_get_via(p, url: str, timeout: float):
                      f"{'' if port in (80, 443) else ':' + str(port)}\r\n"
                      f"User-Agent: {UA}\r\nAccept: */*\r\nConnection: close\r\n\r\n").encode())
             await w.drain()
-            return await read_response(r)
+            return await read_response(r, max_body)
         finally:
             w.close()
 

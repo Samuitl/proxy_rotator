@@ -59,7 +59,7 @@ async def main():
     geoip = GeoIP(config.DATA_DIR)
     geo = Geo(db, geoip)
     checker = Checker(db, settings, pool, geo, geoip)
-    scraper = Scraper(db, settings, checker, geoip)
+    scraper = Scraper(db, settings, checker, geoip, pool)
     geoip.on_loaded.append(checker.backfill_geo)
 
     proxy = ProxyServer(pool, settings, stats)

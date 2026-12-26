@@ -44,9 +44,10 @@ Alternativ gehen die Header `X-Proxy-Country`, `X-Proxy-Rotate`, `X-Proxy-Sessio
 Beim Hinzufügen einer Quelle im Dashboard gibt es zwei Optionen:
 
 - **Base64 / umgedreht dekodieren**: Sucht im Seiteninhalt nach Base64-Blöcken und probiert jeden auf vier Arten: normal dekodiert, umgedreht dekodiert, und jeweils das Ergebnis umgedreht. So werden Seiten erkannt, die `ip:port` z. B. als `base64(umgedreht)` ausliefern. Findet eine Quelle auf normalem Weg nichts, wird das automatisch versucht.
-- **Seiten**: Mit `{page}` (Zählung ab 1) oder `{page0}` (ab 0) in der URL wird geblättert, z. B. `https://beispiel.at/api/proxies?page={page}`. Es geht bis zur eingestellten Seitenzahl (höchstens 100), mit 1 s Pause zwischen den Seiten. Liefert eine Seite nichts Neues oder einen Fehler, wird abgebrochen.
+- **Seiten**: Mit `{page}` (Zählung ab 1) oder `{page0}` (ab 0) in der URL wird geblättert, z. B. `https://beispiel.at/api/proxies?page={page}`. Es geht bis zur eingestellten Seitenzahl (höchstens 5.000), mit einstellbarer **Pause** zwischen den Seiten (±30 % Zufall). Liefert eine Seite nichts Neues, wird abgebrochen. Gefundene Proxys werden bei Mehrseiten-Quellen nach jeder Seite gespeichert, und der Checker legt sofort los.
+- **Über eigene Proxys ab Seite N**: Die Seiten davor werden direkt geladen, ab Seite N jede Seite über einen anderen geprüften Proxy aus dem eigenen Pool (bis zu 4 Versuche pro Seite). Bringt eine Seite über einen Proxy nichts, wird sie mit einem zweiten Proxy gegengeprüft, bevor das Ende angenommen wird. Sind noch keine geprüften Proxys im Pool, wartet der Scraper bis zu 10 Minuten. Danach hört er auf und macht beim nächsten Durchlauf weiter. Direkt weitergeladen wird nie.
 
-Mit **Vorschau** testest du eine Quelle, ohne sie zu speichern.
+Mit **Vorschau** testest du eine Quelle, ohne sie zu speichern. Die Vorschau lädt höchstens 3 Seiten.
 
 Lädt eine Seite die Liste per JavaScript nach, trägst du die nachgeladene Adresse als Quelle ein und nicht die Seite selbst. Die Adresse findest du in den Browser-Entwicklertools unter Netzwerk.
 

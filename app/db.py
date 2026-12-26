@@ -44,7 +44,10 @@ CREATE TABLE IF NOT EXISTS sources(
     last_error TEXT,
     decode INTEGER DEFAULT 0,
     max_pages INTEGER DEFAULT 1,
-    last_alive INTEGER
+    last_alive INTEGER,
+    via_proxy INTEGER DEFAULT 0,
+    direct_pages INTEGER DEFAULT 3,
+    page_delay REAL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS settings(
@@ -72,7 +75,8 @@ class DB:
             self.conn.executescript(SCHEMA)
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(sources)")}
             for col, ddl in (("decode", "INTEGER DEFAULT 0"), ("max_pages", "INTEGER DEFAULT 1"),
-                             ("last_alive", "INTEGER")):
+                             ("last_alive", "INTEGER"), ("via_proxy", "INTEGER DEFAULT 0"),
+                             ("direct_pages", "INTEGER DEFAULT 3"), ("page_delay", "REAL DEFAULT 1")):
                 if col not in cols:
                     self.conn.execute(f"ALTER TABLE sources ADD COLUMN {col} {ddl}")
             pcols = {r[1] for r in self.conn.execute("PRAGMA table_info(proxies)")}
