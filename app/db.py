@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS proxies(
     checks_total INTEGER DEFAULT 0,
     req_ok INTEGER DEFAULT 0,
     req_fail INTEGER DEFAULT 0,
+    next_check REAL DEFAULT 0,           -- wann der Proxy wieder geprüft wird
+    dead_streak INTEGER DEFAULT 0,       -- wie oft in Folge tot (für den Backoff)
+    geo_cc TEXT,                         -- Land der Host-IP laut Offline-GeoIP (vor der Prüfung)
+    prio INTEGER DEFAULT 2,              -- 0 = aktiv, 1 = bevorzugtes Land, 2 = sonstige
     UNIQUE(host, port, protocol)
 );
 CREATE INDEX IF NOT EXISTS idx_proxies_status ON proxies(status, last_checked);
@@ -37,7 +41,10 @@ CREATE TABLE IF NOT EXISTS sources(
     enabled INTEGER DEFAULT 1,
     last_fetch REAL,
     last_count INTEGER,
-    last_error TEXT
+    last_error TEXT,
+    decode INTEGER DEFAULT 0,
+    max_pages INTEGER DEFAULT 1,
+    last_alive INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS settings(
@@ -64,10 +71,23 @@ class DB:
             self.conn.execute("PRAGMA synchronous=NORMAL")
             self.conn.executescript(SCHEMA)
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(sources)")}
-            if "decode" not in cols:
-                self.conn.execute("ALTER TABLE sources ADD COLUMN decode INTEGER DEFAULT 0")
-            if "max_pages" not in cols:
-                self.conn.execute("ALTER TABLE sources ADD COLUMN max_pages INTEGER DEFAULT 1")
+            for col, ddl in (("decode", "INTEGER DEFAULT 0"), ("max_pages", "INTEGER DEFAULT 1"),
+                             ("last_alive", "INTEGER")):
+                if col not in cols:
+                    self.conn.execute(f"ALTER TABLE sources ADD COLUMN {col} {ddl}")
+            pcols = {r[1] for r in self.conn.execute("PRAGMA table_info(proxies)")}
+            migrate = "next_check" not in pcols
+            for col, ddl in (("next_check", "REAL DEFAULT 0"), ("dead_streak", "INTEGER DEFAULT 0"),
+                             ("geo_cc", "TEXT"), ("prio", "INTEGER DEFAULT 2")):
+                if col not in pcols:
+                    self.conn.execute(f"ALTER TABLE proxies ADD COLUMN {col} {ddl}")
+            if migrate:  # Bestand auf den neuen Ablauf umstellen
+                self.conn.execute("UPDATE proxies SET prio=0, next_check=last_checked+900 WHERE status='alive'")
+                self.conn.execute("UPDATE proxies SET dead_streak=1, next_check=last_checked+86400 "
+                                  "WHERE status='dead'")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxies_due ON proxies(prio, next_check)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxies_geo ON proxies(geo_cc)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxies_seen ON proxies(last_seen)")
 
     def q(self, sql, args=()):
         with self.lock:
@@ -87,6 +107,13 @@ class DB:
         with self.lock:
             cur = self.conn.execute(sql, args)
             return cur.rowcount, cur.lastrowid
+
+    async def many_chunked(self, sql, seq, chunk=20000):
+        """Große Schreibvorgänge in Häppchen im Hintergrund-Thread, damit der Proxy nicht hängt."""
+        import asyncio
+        seq = list(seq)
+        for i in range(0, len(seq), chunk):
+            await asyncio.to_thread(self.many, sql, seq[i:i + chunk])
 
     def many(self, sql, seq):
         seq = list(seq)

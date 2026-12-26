@@ -25,7 +25,8 @@ def _read(name):
 
 def create_app(ctx):
     db, settings, stats, pool = ctx["db"], ctx["settings"], ctx["stats"], ctx["pool"]
-    checker, scraper = ctx["checker"], ctx["scraper"]
+    checker, scraper, geoip = ctx["checker"], ctx["scraper"], ctx.get("geoip")
+    stats_cache = {"ts": 0, "data": None}
     dash_pw = ctx["dashboard_password"]
     pages = {"index": _read("index.html"), "login": _read("login.html")}
     failed_logins = {}
@@ -70,31 +71,55 @@ def create_app(ctx):
 
     @authed
     async def api_stats(request):
-        by = lambda col: db.q(f"SELECT {col} AS k, COUNT(*) AS n FROM proxies WHERE status='alive' "  # noqa: E731
-                              f"GROUP BY {col} ORDER BY n DESC")
-        counts = {r["status"]: r["n"] for r in db.q("SELECT status, COUNT(*) n FROM proxies GROUP BY status")}
-        countries = db.q("SELECT COALESCE(country_code,'ZZ') AS code, COALESCE(MAX(country),'Unbekannt') AS name, "
-                         "COUNT(*) AS n, SUM(anonymity='elite') AS elite, SUM(https) AS https, "
-                         "ROUND(AVG(latency_ms)) AS latency FROM proxies WHERE status='alive' "
-                         "GROUP BY COALESCE(country_code,'ZZ') ORDER BY n DESC")
+        if time.time() - stats_cache["ts"] > 3:  # große DB: nicht bei jedem Aufruf neu zählen
+            stats_cache["data"] = await asyncio.to_thread(_db_stats)
+            stats_cache["ts"] = time.time()
+        d = stats_cache["data"]
         return JSONResponse({
-            "counts": {"alive": counts.get("alive", 0), "new": counts.get("new", 0),
-                       "dead": counts.get("dead", 0), "total": sum(counts.values())},
+            **d,
             "pool": pool.stats(),
             "usable": {"http": pool.count(_opts(), False), "https": pool.count(_opts(), True)},
-            "anonymity": by("anonymity"), "protocols": by("protocol"), "countries": countries,
             "traffic": {"total": stats.total, "ok": stats.ok, "fail": stats.fail, "no_proxy": stats.no_proxy,
                         "bytes_up": stats.bytes_up, "bytes_down": stats.bytes_down, "active": stats.active,
                         "series": stats.series()},
             "checker": {**checker.status, "real_ip": checker.real_ip, "geo_error": checker.geo.last_error,
                         "geo_busy": checker.geo.busy},
+            "geoip": geoip.status if geoip else None,
             "scraper": scraper.status,
             "uptime": time.time() - stats.started,
             "proxy_port": config.PROXY_PORT, "proxy_auth": bool(config.PROXY_PASSWORD),
             "rotation_mode": settings.rotation_mode,
+        })
+
+    def _db_stats():
+        now = time.time()
+        by = lambda col: db.q(f"SELECT {col} AS k, COUNT(*) AS n FROM proxies WHERE status='alive' "  # noqa: E731
+                              f"GROUP BY {col} ORDER BY n DESC")
+        counts = {r["status"]: r["n"] for r in db.q("SELECT status, COUNT(*) n FROM proxies GROUP BY status")}
+        countries = db.q("SELECT COALESCE(country_code,'ZZ') AS code, COUNT(*) AS n, SUM(anonymity='elite') AS elite, "
+                         "SUM(https) AS https, ROUND(AVG(latency_ms)) AS latency FROM proxies WHERE status='alive' "
+                         "GROUP BY COALESCE(country_code,'ZZ') ORDER BY n DESC")
+        due = {r["prio"]: r["n"] for r in db.q(
+            "SELECT prio, COUNT(*) n FROM proxies WHERE next_check<=? AND status!='alive' GROUP BY prio", (now,))}
+        waiting = db.scalar("SELECT COUNT(*) FROM proxies WHERE status='dead' AND next_check>?", (now,))
+        preferred = []
+        for cc in settings.preferred_countries:
+            preferred.append({
+                "code": cc,
+                "known": db.scalar("SELECT COUNT(*) FROM proxies WHERE geo_cc=?", (cc,)),
+                "due": db.scalar("SELECT COUNT(*) FROM proxies WHERE geo_cc=? AND status!='alive' "
+                                 "AND next_check<=?", (cc, now)),
+                "alive": db.scalar("SELECT COUNT(*) FROM proxies WHERE status='alive' AND country_code=?", (cc,)),
+            })
+        return {
+            "counts": {"alive": counts.get("alive", 0), "new": counts.get("new", 0),
+                       "dead": counts.get("dead", 0), "total": sum(counts.values())},
+            "queue": {"preferred_due": due.get(1, 0), "other_due": due.get(2, 0), "dead_waiting": waiting},
+            "preferred": preferred,
+            "anonymity": by("anonymity"), "protocols": by("protocol"), "countries": countries,
             "sources": {"enabled": db.scalar("SELECT COUNT(*) FROM sources WHERE enabled=1"),
                         "errors": db.scalar("SELECT COUNT(*) FROM sources WHERE enabled=1 AND last_error IS NOT NULL")},
-        })
+        }
 
     def _opts():
         from .pool import Opts
@@ -156,10 +181,14 @@ def create_app(ctx):
     @authed
     async def api_settings(request):
         if request.method == "POST":
+            old_pref = list(settings.preferred_countries)
             errors = settings.update(await request.json())
             if errors:
                 return JSONResponse({"errors": errors}, status_code=400)
             pool.reload()
+            if list(settings.preferred_countries) != old_pref:
+                ctx["_prio_task"] = asyncio.create_task(checker.recompute_prio())
+            checker.wake.set()
         return JSONResponse(settings.all())
 
     @authed
@@ -220,15 +249,28 @@ def create_app(ctx):
         if action == "scrape":
             scraper.wake.set()
         elif action == "recheck":
-            db.x("UPDATE proxies SET last_checked=0 WHERE status='alive'")
+            db.x("UPDATE proxies SET next_check=0 WHERE status='alive'")
             checker.wake.set()
         elif action == "retry-dead":
-            n, _ = db.x("UPDATE proxies SET status='new', check_fails=0 WHERE status='dead'")
+            n, _ = await asyncio.to_thread(db.x, "UPDATE proxies SET status='new', check_fails=0, dead_streak=0, "
+                                                 "next_check=0 WHERE status='dead'")
+            checker.wake.set()
+            return JSONResponse({"ok": True, "count": n})
+        elif action == "retry-preferred":
+            pref = list(settings.preferred_countries)
+            if not pref:
+                return JSONResponse({"ok": True, "count": 0})
+            n, _ = await asyncio.to_thread(
+                db.x, f"UPDATE proxies SET next_check=0 WHERE status='dead' AND geo_cc IN ({','.join('?' * len(pref))})",
+                pref)
             checker.wake.set()
             return JSONResponse({"ok": True, "count": n})
         elif action == "purge-dead":
-            n, _ = db.x("DELETE FROM proxies WHERE status='dead'")
+            n, _ = await asyncio.to_thread(db.x, "DELETE FROM proxies WHERE status='dead'")
             return JSONResponse({"ok": True, "count": n})
+        elif action == "geoip-update":
+            if geoip:
+                ctx["_geoip_task"] = asyncio.create_task(geoip.ensure(force=True))
         elif action == "reset-sessions":
             pool._sticky.clear()
             pool._time_pins.clear()

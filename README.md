@@ -60,15 +60,29 @@ Fällt ein Proxy aus, wird automatisch der nächste genommen (`max_retries`). Na
 
 ## So wird geprüft
 
-1. **Scraper**: Holt ca. 20 öffentliche Listen (GitHub-Listen, ProxyScrape, free-proxy-list.net …). Die Quellen kannst du im Dashboard ändern.
-2. **Checker**: Ruft über jeden Proxy einen IP-Judge auf (`httpbin.org/get`, `azenv.net`) und vergleicht das Ergebnis mit der eigenen öffentlichen IP:
+1. **Scraper**: Holt alle aktivierten Quellen. Für jede Host-IP wird sofort per **Offline-GeoIP** das Land bestimmt. Proxys aus den **bevorzugten Ländern** (Einstellungen, Standard `AT`) kommen in der Warteschlange nach vorne.
+2. **Vortest**: Ein schneller TCP-Verbindungstest (Standard: 1.500 parallel, 2,5 s Timeout). Der Großteil der Gratis-Proxys fällt hier schon raus, ohne die teure Prüfung zu belegen.
+3. **Volle Prüfung** (nur bei offenem Port): Ein IP-Judge (`httpbin.org/get`, `azenv.net`) wird über den Proxy aufgerufen und mit der eigenen öffentlichen IP verglichen:
    - *transparent*: Deine echte IP ist sichtbar. Diese Proxys werden standardmäßig nie benutzt.
    - *anonymous*: Proxy-Header wie `Via` oder `X-Forwarded-For` sind sichtbar.
    - *elite*: Kein Hinweis auf einen Proxy.
-   Danach folgt ein HTTPS-Test über CONNECT oder SOCKS. Nur bestandene Proxys werden für HTTPS-Ziele benutzt.
-3. **Land**: Die Exit-IP wird über die ip-api.com-Batch-API aufgelöst (kostenlos, wird 14 Tage gecacht).
+   Danach folgt ein HTTPS-Test. Das Land der Exit-IP kommt aus der Offline-GeoIP, ip-api.com dient nur als Rückfall.
+4. **Reihenfolge**: aktive Proxys (erneut prüfen) → bevorzugte Länder → alle anderen. Die Worker laufen durchgehend, ohne Pakete.
+5. **Tote Proxys** werden nicht gelöscht, sondern nach `dead_backoff_h` erneut geprüft (Standard: nach 1, 3, dann alle 7 Tage). Erst wenn ein Proxy `purge_unlisted_days` Tage in keiner Quelle mehr auftaucht, wird er entfernt. Neu geprüft wird also fast nur, was wirklich neu ist.
 
-Aktive Proxys werden alle `recheck_interval_min` Minuten erneut geprüft. Tote werden nach `purge_dead_after_h` Stunden gelöscht und tauchen beim nächsten Scrape wieder als „neu“ auf.
+Im Tab „Quellen“ zeigt die Spalte **Aktiv**, wie viele Proxys einer Quelle gerade funktionieren. Quellen mit 0 % kannst du abschalten.
+
+### Offline-GeoIP
+
+Beim Start wird eine freie IPv4-Länderdatenbank nach `/data/geoip-country-ipv4.csv` geladen und wöchentlich erneuert. Standard ist DB-IP Lite über [sapics/ip-location-db](https://github.com/sapics/ip-location-db) mit mehreren Ausweichquellen. Die DB-IP-Daten stehen unter CC BY 4.0, IP-Geolocation by [DB-IP](https://db-ip.com). Eine eigene Quelle setzt du über `GEOIP_URL` (CSV `start,end,cc` als IPs oder Zahlen). Du kannst die Datei auch selbst ins Volume legen.
+
+Das Land der Host-IP ist eine Schätzung vor der Prüfung. Maßgeblich für `country-xx` ist nach der Prüfung das Land der Exit-IP.
+
+### Leistung
+
+- `prefilter_concurrency` und `check_concurrency` regeln die Parallelität. Auf einem normalen Linux-Host sind 2.000 bis 3.000 Vortests möglich. Einfache Heimrouter können bei sehr vielen Verbindungen instabil werden.
+- Die Compose-Datei setzt `ulimits.nofile` auf 65536.
+- `uvloop` wird automatisch genutzt, wenn installiert (im Image enthalten).
 
 ## Umgebungsvariablen
 
@@ -80,6 +94,7 @@ Aktive Proxys werden alle `recheck_interval_min` Minuten erneut geprüft. Tote w
 | `SECRET_KEY` | generiert | Signiert das Session-Cookie |
 | `DATA_DIR` | `/data` | SQLite-Datenbank und Secrets (Volume) |
 | `LOG_LEVEL` | INFO | |
+| `GEOIP_URL` | – | Eigene Quelle für die Offline-GeoIP-CSV |
 
 Alle anderen Einstellungen werden im Dashboard geändert und in der Datenbank gespeichert.
 
@@ -99,7 +114,8 @@ app/
   upstream.py      HTTP CONNECT, SOCKS4/4a, SOCKS5, Mini-HTTP-Client
   scraper.py       Quellen holen und ip:port parsen
   checker.py       Anonymität, HTTPS, Latenz
-  geo.py           Länder per ip-api.com
+  geoip.py         Offline-GeoIP (IPv4 → Land)
+  geo.py           Land der Exit-IP (offline, Rückfall ip-api.com)
   dashboard.py     Starlette-App, Login, JSON-API
   static/          Dashboard-Oberfläche (Vanilla JS, keine externen Ressourcen)
 ```

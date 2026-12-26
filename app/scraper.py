@@ -136,10 +136,11 @@ def fetch(url: str) -> str:
 
 
 class Scraper:
-    def __init__(self, db, settings, checker):
+    def __init__(self, db, settings, checker, geoip=None):
         self.db = db
         self.s = settings
         self.checker = checker
+        self.geoip = geoip
         self.wake = asyncio.Event()
         self.status = {"running": False, "last_run": None, "next_run": None, "last_new": 0, "last_found": 0}
 
@@ -164,7 +165,8 @@ class Scraper:
                 if i == 0:
                     raise
                 break  # Ende der Seiten erreicht (z. B. 404)
-            new = parse_text(text, src["protocol"], bool(src.get("decode"))) - found
+            new = await asyncio.to_thread(parse_text, text, src["protocol"], bool(src.get("decode")))
+            new -= found
             pages += 1
             if not new:
                 break
@@ -173,11 +175,12 @@ class Scraper:
                 await asyncio.sleep(1)  # Seite nicht überlasten
         return found, pages
 
-    async def scrape_source(self, src):
+    async def scrape_source(self, src, alive):
         try:
             found, _ = await self.fetch_source(src)
-            self.db.x("UPDATE sources SET last_fetch=?, last_count=?, last_error=NULL WHERE id=?",
-                      (time.time(), len(found), src["id"]))
+            n_alive = len(found & alive)
+            self.db.x("UPDATE sources SET last_fetch=?, last_count=?, last_alive=?, last_error=NULL WHERE id=?",
+                      (time.time(), len(found), n_alive, src["id"]))
             return found
         except Exception as e:  # noqa: BLE001
             self.db.x("UPDATE sources SET last_fetch=?, last_error=? WHERE id=?",
@@ -185,32 +188,48 @@ class Scraper:
             log.warning("Quelle fehlgeschlagen %s: %s", src["url"], e)
             return set()
 
+    def _build_rows(self, merged: dict, now: float):
+        pref = set(self.s.preferred_countries)
+        geo = self.geoip if self.geoip and self.geoip.ready else None
+        cache = {}
+        rows = []
+        for (ip, port, proto), url in merged.items():
+            cc = None
+            if geo:
+                cc = cache.get(ip)
+                if cc is None:
+                    cc = cache[ip] = geo.lookup(ip) or "ZZ"
+            rows.append((ip, port, proto, url[:200], now, now, cc, 1 if cc in pref else 2))
+        return rows
+
     async def scrape_all(self):
         self.status["running"] = True
         try:
             sources = self.db.q("SELECT * FROM sources WHERE enabled=1")
+            alive = {(r["host"], r["port"], r["protocol"]) for r in
+                     self.db.q("SELECT host, port, protocol FROM proxies WHERE status='alive'")}
             sem = asyncio.Semaphore(6)
+            merged = {}
 
             async def one(src):
                 async with sem:
-                    return src["url"], await self.scrape_source(src)
+                    for key in await self.scrape_source(src, alive):
+                        merged.setdefault(key, src["url"])
 
-            results = await asyncio.gather(*(one(s) for s in sources))
+            await asyncio.gather(*(one(s) for s in sources))
             now = time.time()
             before = self.db.scalar("SELECT COUNT(*) FROM proxies")
-            rows = []
-            seen = set()
-            for url, found in results:
-                for ip, port, proto in found:
-                    if (ip, port, proto) not in seen:
-                        seen.add((ip, port, proto))
-                        rows.append((ip, port, proto, url[:200], now, now))
-            self.db.many("INSERT INTO proxies(host,port,protocol,source,first_seen,last_seen) "
-                         "VALUES(?,?,?,?,?,?) ON CONFLICT(host,port,protocol) "
-                         "DO UPDATE SET last_seen=excluded.last_seen", rows)
+            rows = await asyncio.to_thread(self._build_rows, merged, now)
+            merged.clear()
+            await self.db.many_chunked(
+                "INSERT INTO proxies(host,port,protocol,source,first_seen,last_seen,geo_cc,prio,next_check) "
+                "VALUES(?,?,?,?,?,?,?,?,0) ON CONFLICT(host,port,protocol) "
+                "DO UPDATE SET last_seen=excluded.last_seen, geo_cc=COALESCE(proxies.geo_cc, excluded.geo_cc)",
+                rows)
             new = self.db.scalar("SELECT COUNT(*) FROM proxies") - before
             self.status.update(last_run=now, last_found=len(rows), last_new=new)
             log.info("Scrape: %d Proxys gefunden, %d neu aus %d Quellen", len(rows), new, len(sources))
+            await self.checker.backfill_geo()
             self.checker.wake.set()
         finally:
             self.status["running"] = False
